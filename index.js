@@ -40,6 +40,29 @@ const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 const KV_KEY = process.env.STATE_KEY || 'deep:state';
 const kvOn = () => Boolean(KV_URL && KV_TOKEN);
 
+/**
+ * Reclaiming a name is never something a phone can do on its own. Either the
+ * person presents the recovery code they were given when they registered, or
+ * the operator does it with this secret, which never ships in the app.
+ */
+const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
+
+/** Crockford-ish alphabet: no I, L, O or U, so it cannot be misread aloud. */
+const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+function makeRecoveryCode() {
+  const bytes = crypto.randomBytes(12);
+  let out = '';
+  for (let i = 0; i < 12; i += 1) {
+    if (i && i % 4 === 0) out += '-';
+    out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return out;
+}
+
+/** Codes are compared in a form that ignores case, dashes and spaces. */
+const tidyCode = (raw) => String(raw || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const STORE = path.join(DATA_DIR, 'relay.json');
 
@@ -255,36 +278,40 @@ const server = http.createServer(async (req, res) => {
     }
 
     const existing = db.accounts[username];
+    let recoveryCode = null;
     if (existing) {
-      // Same phone coming back, or a reinstall reclaiming its own name.
+      // The name is taken. The only way to move it to this device is the
+      // recovery code the account was given when it was made: knowing the name,
+      // or holding the app, is not enough.
       if (existing.deviceId !== card.deviceId) {
-        // Reclaim is deliberate, never silent: the caller has to ask for it
-        // after being told the name is in use, and it is only available while
-        // the account has not been reclaimed once and is not in a conversation.
-        if (existing.claimed) {
-          return json(res, 409, { error: 'username_taken' });
+        const presented = tidyCode(body.recoveryCode);
+        if (!presented || !existing.recoveryHash || sha(presented) !== existing.recoveryHash) {
+          return json(res, 409, { error: 'username_in_use', displayName: existing.displayName });
         }
+        // A linked account cannot be moved at all: that would be a takeover of
+        // a live conversation, not a reinstall.
         if (existing.peer) {
           return json(res, 409, { error: 'username_linked' });
         }
-        if (body.reclaim !== true) {
-          return json(res, 409, { error: 'username_in_use', reclaimable: true, displayName: existing.displayName });
-        }
-        // The person said this name is theirs. Take it over on this device.
         delete db.devices[existing.deviceId];
-        existing.claimed = true;
+        recoveryCode = makeRecoveryCode();
       }
     } else if (Object.keys(db.accounts).length >= MAX_ACCOUNTS) {
       return json(res, 403, { error: 'registry_full' });
     }
 
     const token = rid(32);
+    if (!recoveryCode && (!existing || existing.deviceId !== card.deviceId)) {
+      recoveryCode = makeRecoveryCode();
+    }
     db.accounts[username] = {
       username,
       displayName,
       deviceId: card.deviceId,
       publicKey: card.publicKey,
-      claimed: existing?.claimed || false,
+      recoveryHash: recoveryCode
+        ? sha(tidyCode(recoveryCode))
+        : existing?.recoveryHash || null,
       createdAt: existing?.createdAt || now(),
     };
     db.devices[card.deviceId] = {
@@ -294,7 +321,46 @@ const server = http.createServer(async (req, res) => {
       lastSeen: now(),
     };
     dirty = true;
-    return json(res, 200, { username, displayName, deviceId: card.deviceId, token });
+    // The code is shown once, at the moment the account is made. It is not
+    // stored anywhere it could be read back.
+    return json(res, 200, {
+      username,
+      displayName,
+      deviceId: card.deviceId,
+      token,
+      recoveryCode: recoveryCode || undefined,
+    });
+  }
+
+  // Operator-only reclaim. Used when a phone is gone and the recovery code was
+  // never written down: it clears the account's device and issues a fresh
+  // recovery code, which the person then uses to register from the new phone.
+  // The secret lives on the server only; it is never in the app.
+  if (url.pathname === '/v1/admin/reclaim' && req.method === 'POST') {
+    if (!ADMIN_SECRET || req.headers['x-admin-secret'] !== ADMIN_SECRET) {
+      return json(res, 403, { error: 'forbidden' });
+    }
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return json(res, 400, { error: 'bad_request' });
+    }
+    const username = normaliseUsername(body.username);
+    const acct = db.accounts[username];
+    if (!acct) return json(res, 404, { error: 'no_such_user' });
+
+    const code = makeRecoveryCode();
+    if (acct.deviceId) delete db.devices[acct.deviceId];
+    acct.deviceId = null;
+    acct.publicKey = null;
+    acct.peer = null;
+    acct.recoveryHash = sha(tidyCode(code));
+    for (const other of Object.values(db.accounts)) {
+      if (other.peer === username) other.peer = null;
+    }
+    dirty = true;
+    return json(res, 200, { username, recoveryCode: code });
   }
 
   // Find the other person by username. Returns only what search needs.
