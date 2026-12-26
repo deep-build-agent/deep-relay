@@ -366,6 +366,21 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { username, recoveryCode: code });
   }
 
+  // A fresh recovery code for the account that owns this device. Nothing else
+  // moves: the name, this device and the link stay exactly as they are. The
+  // code it replaces stops working, which is the point of asking for a new one.
+  if (url.pathname === '/v1/recovery' && req.method === 'POST') {
+    const me = authDevice(req);
+    if (!me) return json(res, 401, { error: 'unauthorized' });
+    const username = db.devices[me]?.username;
+    const acct = db.accounts[username];
+    if (!acct) return json(res, 404, { error: 'no_such_user' });
+    const code = makeRecoveryCode();
+    acct.recoveryHash = sha(tidyCode(code));
+    dirty = true;
+    return json(res, 200, { username, recoveryCode: code });
+  }
+
   // Find the other person by username. Returns only what search needs.
   if (url.pathname === '/v1/search' && req.method === 'GET') {
     const me = authDevice(req);
