@@ -37,7 +37,10 @@ const APP_SECRET = process.env.APP_SECRET || 'deep-app-v1-8f3c1a7e5b';
  */
 const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
 const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
-const KV_KEY = process.env.STATE_KEY || 'deep:state';
+// A fresh registry key: both phones are re-registering from scratch, so the live
+// relay starts empty. The old key stays in Upstash as a backup; point this back
+// at it to restore the previous registry.
+const KV_KEY = `${process.env.STATE_KEY || 'deep:state'}-r1`;
 const kvOn = () => Boolean(KV_URL && KV_TOKEN);
 
 /**
