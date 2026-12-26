@@ -258,11 +258,19 @@ const server = http.createServer(async (req, res) => {
     if (existing) {
       // Same phone coming back, or a reinstall reclaiming its own name.
       if (existing.deviceId !== card.deviceId) {
+        // Reclaim is deliberate, never silent: the caller has to ask for it
+        // after being told the name is in use, and it is only available while
+        // the account has not been reclaimed once and is not in a conversation.
         if (existing.claimed) {
-          // Already reclaimed once; refuse to thrash the seat.
           return json(res, 409, { error: 'username_taken' });
         }
-        // Evict the old device and take the name over on this device.
+        if (existing.peer) {
+          return json(res, 409, { error: 'username_linked' });
+        }
+        if (body.reclaim !== true) {
+          return json(res, 409, { error: 'username_in_use', reclaimable: true, displayName: existing.displayName });
+        }
+        // The person said this name is theirs. Take it over on this device.
         delete db.devices[existing.deviceId];
         existing.claimed = true;
       }
