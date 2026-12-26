@@ -29,6 +29,17 @@ const MAX_ACCOUNTS = 2;
 /** Baked into the app build. It keeps non-app clients out of registration. */
 const APP_SECRET = process.env.APP_SECRET || 'deep-app-v1-8f3c1a7e5b';
 
+/**
+ * Durable state. The host's disk only lasts as long as one instance, so the
+ * registry is also written to an Upstash Redis key over its REST API and read
+ * back at boot. Without these two variables the relay still runs, but a
+ * restart would wipe the two accounts.
+ */
+const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const KV_KEY = process.env.STATE_KEY || 'deep:state';
+const kvOn = () => Boolean(KV_URL && KV_TOKEN);
+
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const STORE = path.join(DATA_DIR, 'relay.json');
 
@@ -50,7 +61,64 @@ setInterval(() => {
   } catch (e) {
     console.error('deep: save failed', e.message);
   }
+  pushKV();
 }, 1500).unref();
+
+let kvBusy = false;
+let kvAgain = false;
+
+/** Write the whole registry to Redis. Small enough that a full overwrite is fine. */
+async function pushKV() {
+  if (!kvOn()) return;
+  if (kvBusy) {
+    kvAgain = true;
+    return;
+  }
+  kvBusy = true;
+  try {
+    const r = await fetch(`${KV_URL}/set/${KV_KEY}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KV_TOKEN}` },
+      body: JSON.stringify(db),
+    });
+    if (!r.ok) console.error('deep: kv save http', r.status);
+  } catch (e) {
+    console.error('deep: kv save failed', e.message);
+  } finally {
+    kvBusy = false;
+    if (kvAgain) {
+      kvAgain = false;
+      pushKV();
+    }
+  }
+}
+
+/** Read the registry back at boot. Returns true when a stored state was found. */
+async function pullKV() {
+  if (!kvOn()) return false;
+  try {
+    const r = await fetch(`${KV_URL}/get/${KV_KEY}`, {
+      headers: { authorization: `Bearer ${KV_TOKEN}` },
+    });
+    if (!r.ok) {
+      console.error('deep: kv load http', r.status);
+      return false;
+    }
+    const j = await r.json();
+    if (typeof j.result === 'string' && j.result) {
+      const stored = JSON.parse(j.result);
+      for (const k of ['accounts', 'devices', 'links', 'pending']) {
+        if (stored[k] && typeof stored[k] === 'object') db[k] = stored[k];
+      }
+      console.log('deep: state restored from kv,', Object.keys(db.accounts).length, 'accounts');
+      return true;
+    }
+    console.log('deep: kv has no state yet, starting empty');
+  } catch (e) {
+    console.error('deep: kv load failed', e.message);
+  }
+  return false;
+}
 
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const rid = (n = 16) => crypto.randomBytes(n).toString('hex');
@@ -163,6 +231,7 @@ const server = http.createServer(async (req, res) => {
       protocol: 'deep/v2',
       accounts: Object.keys(db.accounts).length,
       seats: MAX_ACCOUNTS - Object.keys(db.accounts).length,
+      durable: kvOn(),
       uptime: Math.round(process.uptime()),
     });
   }
@@ -381,6 +450,8 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => {});
 });
 
+await pullKV();
+
 server.listen(PORT, () => {
-  console.log(`deep relay listening on :${PORT}`);
+  console.log(`deep relay listening on :${PORT} (durable: ${kvOn()})`);
 });
