@@ -24,7 +24,7 @@ const PORT = Number(process.env.PORT || 8787);
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 const MAX_QUEUE = 300;
 const MAX_BODY = 6 * 1024 * 1024;
-const MAX_ACCOUNTS = 3;
+const MAX_ACCOUNTS = 4;
 
 /** Baked into the app build. It keeps non-app clients out of registration. */
 const APP_SECRET = process.env.APP_SECRET || 'deep-app-v1-8f3c1a7e5b';
