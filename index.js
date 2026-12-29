@@ -204,10 +204,53 @@ function authDevice(req) {
 }
 
 const sockets = new Map();
+
+/**
+ * Long-poll fallback.
+ *
+ * On a network where the WebSocket upgrade never completes, nothing above this
+ * line ever runs: no socket, no presence, no messages. These waiters let an
+ * ordinary HTTPS request stand in for the socket. A parked request is just
+ * another way to be reachable, so every existing caller keeps working: send()
+ * hands a frame to a waiter exactly as it would hand it to a socket.
+ */
+const waiters = new Map();
+
+function parkWaiter(deviceId, res, waitMs) {
+  const entry = { res, timer: null, done: false };
+  entry.timer = setTimeout(() => finishWaiter(deviceId, entry, []), waitMs);
+  const list = waiters.get(deviceId) || [];
+  list.push(entry);
+  waiters.set(deviceId, list);
+  return entry;
+}
+
+function takeWaiter(deviceId) {
+  const list = waiters.get(deviceId);
+  if (!list || !list.length) return null;
+  const entry = list.shift();
+  if (!list.length) waiters.delete(deviceId);
+  return entry;
+}
+
+function finishWaiter(deviceId, entry, frames) {
+  if (!entry || entry.done) return;
+  entry.done = true;
+  clearTimeout(entry.timer);
+  try {
+    json(entry.res, 200, { ok: true, frames });
+  } catch {}
+}
+
 function send(deviceId, payload) {
   const ws = sockets.get(deviceId);
   if (ws && ws.readyState === 1) {
     ws.send(JSON.stringify(payload));
+    return true;
+  }
+  const entry = takeWaiter(deviceId);
+  if (entry) {
+    finishWaiter(deviceId, entry, [payload]);
     return true;
   }
   return false;
@@ -312,6 +355,11 @@ const server = http.createServer(async (req, res) => {
       displayName,
       deviceId: card.deviceId,
       publicKey: card.publicKey,
+      // A phone that re-registers for a fresh token is the same phone: keep the
+      // conversation it is already in. Without this, a re-register from the
+      // same device silently unlinks both accounts, and after that neither
+      // phone can send and neither is told why.
+      peer: existing && existing.deviceId === card.deviceId ? existing.peer || null : null,
       recoveryHash: recoveryCode
         ? sha(tidyCode(recoveryCode))
         : existing?.recoveryHash || null,
@@ -425,6 +473,68 @@ const server = http.createServer(async (req, res) => {
         deviceId: db.accounts[them].deviceId,
       },
     });
+  }
+
+  // Long-poll: stand in for the socket where the upgrade never completes.
+  if (url.pathname === '/v1/poll' && req.method === 'GET') {
+    const deviceId = deviceForToken(url.searchParams.get('token') || '');
+    if (!deviceId) return json(res, 401, { error: 'unauthorized' });
+    touch(deviceId);
+    const peerHere = peerOf(deviceId);
+    if (peerHere) presenceTo(peerHere);
+    const pending = db.pending[deviceId] || [];
+    if (pending.length) {
+      db.pending[deviceId] = [];
+      dirty = true;
+      return json(res, 200, { ok: true, frames: pending.map((env) => ({ t: 'msg', env })) });
+    }
+    const waitMs = Math.min(25000, Math.max(0, Number(url.searchParams.get('wait') || 25) * 1000));
+    if (!waitMs) return json(res, 200, { ok: true, frames: [] });
+    parkWaiter(deviceId, res, waitMs);
+    return;
+  }
+
+  // The frames a socket would send, over plain HTTPS. Same semantics, same
+  // answers, so the app can use one outbox for both transports.
+  if (url.pathname === '/v1/frames' && req.method === 'POST') {
+    const me = authDevice(req);
+    if (!me) return json(res, 401, { error: 'unauthorized' });
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return json(res, 400, { error: 'bad_request' });
+    }
+    const incoming = Array.isArray(body && body.frames) ? body.frames.slice(0, 32) : [];
+    const replies = [];
+    touch(me);
+    for (const m of incoming) {
+      if (!m || typeof m !== 'object') continue;
+      if (m.t === 'send' && m.env && typeof m.env === 'object') {
+        const env = m.env;
+        // The socket path ignores a mismatched sender in silence; keep that.
+        if (env.from !== me) continue;
+        const to = peerOf(me);
+        if (!to) {
+          replies.push({ t: 'error', error: 'not_linked' });
+          continue;
+        }
+        if (!send(to, { t: 'msg', env })) queue(to, env);
+        replies.push({ t: 'sent', id: env.id, at: Date.now() });
+      } else if (m.t === 'ack' && m.id) {
+        const list = db.pending[me] || [];
+        const next = list.filter((e) => e.id !== m.id);
+        if (next.length !== list.length) {
+          db.pending[me] = next;
+          dirty = true;
+        }
+        const peerId = peerOf(me);
+        if (peerId) send(peerId, { t: 'delivered', id: m.id });
+      } else if (m.t === 'ping') {
+        replies.push({ t: 'pong', at: Date.now() });
+      }
+    }
+    return json(res, 200, { ok: true, frames: replies });
   }
 
   // Who am I, and am I linked?
