@@ -37,11 +37,27 @@ const APP_SECRET = process.env.APP_SECRET || 'deep-app-v1-8f3c1a7e5b';
  */
 const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
 const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+// A plain Redis connection, which is what a Key Value instance in our own
+// Render account gives us. The Upstash variables need an account we do not
+// have; this one does not.
+const REDIS_URL = process.env.REDIS_URL || '';
 // A fresh registry key: both phones are re-registering from scratch, so the live
 // relay starts empty. The old key stays in Upstash as a backup; point this back
 // at it to restore the previous registry.
 const KV_KEY = `${process.env.STATE_KEY || 'deep:state'}-r1`;
-const kvOn = () => Boolean(KV_URL && KV_TOKEN);
+const kvOn = () => Boolean(REDIS_URL) || Boolean(KV_URL && KV_TOKEN);
+
+let redis = null;
+async function redisReady() {
+  if (!REDIS_URL) return null;
+  if (redis) return redis;
+  const { createClient } = await import('redis');
+  const client = createClient({ url: REDIS_URL });
+  client.on('error', (e) => console.error('deep: redis', e.message));
+  await client.connect();
+  redis = client;
+  return redis;
+}
 
 /**
  * Reclaiming a name is never something a phone can do on its own. Either the
@@ -102,12 +118,17 @@ async function pushKV() {
   }
   kvBusy = true;
   try {
-    const r = await fetch(`${KV_URL}/set/${KV_KEY}`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${KV_TOKEN}` },
-      body: JSON.stringify(db),
-    });
-    if (!r.ok) console.error('deep: kv save http', r.status);
+    if (REDIS_URL) {
+      const client = await redisReady();
+      await client.set(KV_KEY, JSON.stringify(db));
+    } else {
+      const r = await fetch(`${KV_URL}/set/${KV_KEY}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${KV_TOKEN}` },
+        body: JSON.stringify(db),
+      });
+      if (!r.ok) console.error('deep: kv save http', r.status);
+    }
   } catch (e) {
     console.error('deep: kv save failed', e.message);
   } finally {
@@ -122,6 +143,24 @@ async function pushKV() {
 /** Read the registry back at boot. Returns true when a stored state was found. */
 async function pullKV() {
   if (!kvOn()) return false;
+  if (REDIS_URL) {
+    try {
+      const client = await redisReady();
+      const raw = await client.get(KV_KEY);
+      if (typeof raw === 'string' && raw) {
+        const stored = JSON.parse(raw);
+        for (const k of ['accounts', 'devices', 'links', 'pending']) {
+          if (stored[k] && typeof stored[k] === 'object') db[k] = stored[k];
+        }
+        console.log('deep: state restored from redis,', Object.keys(db.accounts).length, 'accounts');
+        return true;
+      }
+      console.log('deep: redis has no state yet, starting empty');
+    } catch (e) {
+      console.error('deep: redis load failed', e.message);
+    }
+    return false;
+  }
   try {
     const r = await fetch(`${KV_URL}/get/${KV_KEY}`, {
       headers: { authorization: `Bearer ${KV_TOKEN}` },
